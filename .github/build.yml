@@ -1,0 +1,146 @@
+
+name: build-android-vulkan
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      LLAMA_TAG: b11913
+      NDK_VERSION: r27c
+
+    steps:
+      - name: Checkout (wrapper toolchain)
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake ninja-build \
+            glslc libvulkan-dev spirv-headers python3 unzip wget
+
+      - name: Clone llama.cpp
+        run: |
+          git clone --depth 1 --branch ${LLAMA_TAG} https://github.com/ggml-org/llama.cpp.git
+          cd llama.cpp && git log -1 --oneline
+
+      - name: Fetch Khronos headers
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git
+
+      - name: Patch ggml-vulkan (Mali)
+        run: |
+          cd llama.cpp
+          python3 - <<'PYEOF'
+          p = 'ggml/src/ggml-vulkan/ggml-vulkan.cpp'
+          s = open(p).read()
+          n = 0
+
+          old1 = '        device->vulkan_memory_model = vk12_features.vulkanMemoryModel;\n'
+          if s.count(old1) == 1:
+              add1 = (
+                '        if (device->buffer_device_address && device->properties.apiVersion < VK_API_VERSION_1_2) {\n'
+                '            device_extensions.push_back("VK_KHR_buffer_device_address");\n'
+                '        }\n'
+                '        if (vk12_features.timelineSemaphore && device->properties.apiVersion < VK_API_VERSION_1_2) {\n'
+                '            device_extensions.push_back("VK_KHR_timeline_semaphore");\n'
+                '        }\n'
+              )
+              s = s.replace(old1, old1 + add1, 1)
+              n += 1
+
+          old2 = '        device_extensions.push_back("VK_KHR_16bit_storage");'
+          if s.count(old2) == 1:
+              new2 = (
+                '        if (device->properties.apiVersion < VK_API_VERSION_1_1) {\n'
+                '            device_extensions.push_back("VK_KHR_16bit_storage");\n'
+                '        }'
+              )
+              s = s.replace(old2, new2, 1)
+              n += 1
+
+          old3 = '        device->device = device->physical_device.createDevice(device_create_info);'
+          if s.count(old3) == 1:
+              add3 = (
+                old3 + '\n'
+                '        VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device);'
+              )
+              s = s.replace(old3, add3, 1)
+              n += 1
+
+          old4 = '        device->has_internally_synchronized_queues = internally_synchronized_queues_features.internallySynchronizedQueues;'
+          if s.count(old4) == 1:
+              s = s.replace(
+                old4,
+                '        device->has_internally_synchronized_queues = false; // Mali workaround (getQueue2 NULL)',
+                1
+              )
+              n += 1
+
+          old5 = '    h->queue = device->device.getQueue2(queue_info2);'
+          if s.count(old5) == 1:
+              new5 = (
+                '    h->queue = device->device.getQueue2(queue_info2);\n'
+                '    if (h->queue == nullptr) {\n'
+                '        // Mali workaround: getQueue2() may return a NULL handle.\n'
+                '        h->queue = device->device.getQueue(queue_family_index, queue_index);\n'
+                '    }'
+              )
+              s = s.replace(old5, new5, 1)
+              n += 1
+
+          assert n >= 4, 'only %d patches applied' % n
+          open(p, 'w').write(s)
+          print('applied', n, 'patches')
+          PYEOF
+
+          echo '--- verify ---'
+          grep -n 'VK_KHR_timeline_semaphore\|has_internally_synchronized_queues = false\|getQueue(queue_family_index\|VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device)' ggml/src/ggml-vulkan/ggml-vulkan.cpp
+
+      - name: Download Android NDK
+        run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip
+          unzip -q android-ndk-${NDK_VERSION}-linux.zip
+          echo "ANDROID_NDK=$PWD/android-ndk-${NDK_VERSION}" >> $GITHUB_ENV
+
+      - name: Configure
+        run: |
+          KHDR="-I$GITHUB_WORKSPACE/Vulkan-Headers/include -I$GITHUB_WORKSPACE/SPIRV-Headers/include"
+          cd llama.cpp
+          cmake -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/android-vulkan-toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$KHDR" -DCMAKE_CXX_FLAGS="$KHDR" \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod \
+            -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR=$GITHUB_WORKSPACE/Vulkan-Headers/include \
+            -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+            -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build
+        run: cmake --build llama.cpp/build-android -j$(nproc)
+
+      - name: Package
+        run: |
+          set -e
+          mkdir -p dist && cp -a llama.cpp/build-android/bin/. dist/
+          cd dist
+          for f in lib*.so.*; do
+            [ -e "$f" ] || continue
+            base="${f%%.so.*}.so"
+            [ -e "$base" ] || cp -a "$f" "$base"
+          done
+          cd "$GITHUB_WORKSPACE"
+          tar czf llama-android-arm64-vulkan.tar.gz -C dist .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-android-arm64-vulkan
+          path: llama-android-arm64-vulkan.tar.gz
+          retention-days: 30
+          
